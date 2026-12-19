@@ -39,6 +39,8 @@ import {
 } from './lib/spec-helpers.ts';
 import { closeAllWindows } from './lib/window-helpers.ts';
 
+import type { AddressInfo } from 'node:net';
+
 describe('session module', { retry: 0 }, () => {
   const fixtures = path.resolve(import.meta.dirname, 'fixtures');
   const url = 'http://127.0.0.1';
@@ -2440,6 +2442,66 @@ describe('session module', { retry: 0 }, () => {
       await w.loadURL(url);
       expect(headers!['user-agent']).toBe(userAgent);
       expect(headers!['accept-language']).toBe('en-US,fr;q=0.9,de;q=0.8');
+    });
+
+    it('inherits the User-Agent in out-of-process iframes', async () => {
+      const userAgent = 'test-agent';
+      const ses = session.fromPartition('' + Math.random());
+      ses.setUserAgent(userAgent);
+
+      let port = 0;
+      let crossSiteFetchUserAgent: string | undefined;
+      const server = http.createServer((req, res) => {
+        if (req.url === '/from-iframe?cross-site') {
+          crossSiteFetchUserAgent = req.headers['user-agent'];
+        }
+        res.setHeader('Content-Type', 'text/html');
+        if (req.url === '/main') {
+          // 127.0.0.1 and 127.0.0.2 are different sites, so the second iframe
+          // is an out-of-process iframe.
+          res.end(`<!doctype html><body>
+            <iframe src="http://127.0.0.1:${port}/child?frame=same-site"></iframe>
+            <iframe src="http://127.0.0.2:${port}/child?frame=cross-site"></iframe>
+          </body>`);
+        } else if (req.url === '/child?frame=cross-site') {
+          res.end(`<!doctype html><body>
+            <script>fetch('/from-iframe?cross-site')</script>
+          </body>`);
+        } else {
+          res.end('<!doctype html><body>child</body>');
+        }
+      });
+      server.listen(0, '0.0.0.0');
+      await once(server, 'listening');
+      port = (server.address() as AddressInfo).port;
+
+      try {
+        const w = new BrowserWindow({ show: false, webPreferences: { session: ses } });
+        const subframesLoaded = new Promise<void>((resolve) => {
+          let loaded = 0;
+          w.webContents.on('did-frame-finish-load', (_event, isMainFrame) => {
+            if (!isMainFrame && ++loaded === 2) resolve();
+          });
+        });
+        await w.loadURL(`http://127.0.0.1:${port}/main`);
+        await subframesLoaded;
+
+        const frames = w.webContents.mainFrame.framesInSubtree;
+        const sameSite = frames.find((frame) => frame.url.includes('frame=same-site'))!;
+        const crossSite = frames.find((frame) => frame.url.includes('frame=cross-site'))!;
+
+        // Make sure the test actually covers an out-of-process iframe.
+        expect(crossSite.processId).not.toBe(w.webContents.mainFrame.processId);
+        expect(sameSite.processId).toBe(w.webContents.mainFrame.processId);
+
+        expect(await sameSite.executeJavaScript('navigator.userAgent')).toBe(userAgent);
+        expect(await crossSite.executeJavaScript('navigator.userAgent')).toBe(userAgent);
+
+        await waitUntil(() => crossSiteFetchUserAgent !== undefined);
+        expect(crossSiteFetchUserAgent).toBe(userAgent);
+      } finally {
+        server.close();
+      }
     });
   });
 
